@@ -1,0 +1,8 @@
+from dataclasses import dataclass
+
+
+@dataclass
+class Document:
+    id: str
+    text: str
+    date: str | None = None

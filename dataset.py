@@ -1,4 +1,5 @@
 import json
+from models import Document
 
 
 def load_dataset(path):
@@ -49,6 +50,23 @@ def load_dataset(path):
     return cleaned_dataset
 
 
+def sessions_to_documents(sessions: list[dict]) -> list[Document]:
+    documents = []
+    for session in sessions:
+        session_id = session["id"]
+        session_date = session["date"]
+        text = ""
+        text = "\n".join(message["content"] for message in session["messages"])
+
+        documents.append(Document(id=session_id, text=text, date=session_date))
+
+    return documents
+
+
 if __name__ == "__main__":
     dataset = load_dataset("data/longmemeval_s_cleaned.json")
-    print(f"Loaded {len(dataset)} questions.")
+
+    documents = sessions_to_documents(dataset[0]["sessions"])
+    assert len(documents) == len(dataset[0]["sessions"])
+    print(len(documents))
+    print(documents[0])

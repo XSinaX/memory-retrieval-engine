@@ -1,24 +1,34 @@
-from random import Random
-from playsound3 import playsound
 from pathlib import Path
+from random import Random
 from statistics import mean
-from tqdm import tqdm
+
+from playsound3 import playsound
 from sentence_transformers import SentenceTransformer
-import torch
+from tqdm import tqdm
 
 from dataset import load_dataset, sessions_to_documents
-from evaluation import evaluate_retrieval
-from tokenization import tokenize
-from indexing import build_inverted_index
-from retrieval import random_retrieve, bm25_retrieve, dense_retrieve
+from embedding_cache import EmbeddingCache
 from embeddings import encode_texts
+from evaluation import evaluate_retrieval
+from fusion import reciprocal_rank_fusion, weighted_score_fusion
+from indexing import build_inverted_index
+from models import Document, RetrievalResult
+from retrieval import random_retrieve, bm25_retrieve, dense_retrieve
+from tokenization import tokenize
 
 BASE_DIR = Path(__file__).resolve().parent
 K_VALUES = [1, 3, 5, 10]
 
 
-def retrieve(query, documents, strategy, rng, model: SentenceTransformer | None = None):
-
+def retrieve(
+    query: str,
+    documents: list[Document],
+    strategy: str,
+    rng: Random,
+    model: SentenceTransformer | None = None,
+    cache: EmbeddingCache | None = None,
+    config: dict | None = None,
+) -> RetrievalResult:
     if strategy == "random":
         document_ids = [doc.id for doc in documents]
         return random_retrieve(document_ids, rng)
@@ -30,60 +40,157 @@ def retrieve(query, documents, strategy, rng, model: SentenceTransformer | None 
         query_tokens = tokenize(query)
 
         return bm25_retrieve(query_tokens, index)
+
     elif strategy == "dense":
-        if model is None:
-            raise ValueError("Dense retrieval requires an embedding model.")
+        if model is None or cache is None or config is None:
+            raise ValueError("Dense retrieval requires a model, cache and configuration.")
 
         document_texts = [doc.text for doc in documents]
         document_ids = [doc.id for doc in documents]
 
-        document_embeddings = encode_texts(document_texts, model)
-        query_embedding = encode_texts([query], model)[0]
+        document_embeddings = encode_texts(document_texts, model, cache, config)
+
+        query_embedding = encode_texts([query], model, cache, config)[0]
 
         return dense_retrieve(query_embedding, document_embeddings, document_ids)
 
     raise ValueError(f"Unsupported strategy: {strategy}")
 
 
-def run_benchmark(strategies: list[str], model_name: str = "all-MiniLM-L6-v2"):
-    dataset = load_dataset("data/longmemeval_s_cleaned.json")
+def retrieve_many(
+    query: str,
+    documents: list[Document],
+    strategies: list[str],
+    rng: Random,
+    model: SentenceTransformer | None = None,
+    cache: EmbeddingCache | None = None,
+    config: dict | None = None,
+) -> dict[str, RetrievalResult]:
+    results: dict[str, RetrievalResult] = {}
+
+    def get_result(strategy: str) -> RetrievalResult:
+        if strategy not in results:
+            if strategy == "bm25_dense_rrf":
+                ranking = reciprocal_rank_fusion(
+                    [
+                        get_result("bm25").ranking,
+                        get_result("dense").ranking,
+                    ]
+                )
+
+                results[strategy] = RetrievalResult(
+                    ranking=ranking,
+                    scores=None,
+                )
+
+            elif strategy == "bm25_dense_weighted":
+                bm25_scores = get_result("bm25").scores
+                dense_scores = get_result("dense").scores
+
+                if bm25_scores is None or dense_scores is None:
+                    raise ValueError("Weighted fusion requires scores from both retrievers.")
+
+                results[strategy] = weighted_score_fusion(
+                    bm25_scores,
+                    dense_scores,
+                    alpha=0.5,
+                )
+
+            else:
+                results[strategy] = retrieve(
+                    query,
+                    documents,
+                    strategy,
+                    rng,
+                    model=model,
+                    cache=cache,
+                    config=config,
+                )
+
+        return results[strategy]
+
+    return {strategy: get_result(strategy) for strategy in strategies}
+
+
+def run_benchmark(
+    strategies: list[str],
+    model_name: str = "all-MiniLM-L6-v2",
+):
+    dataset = load_dataset(str(BASE_DIR / "data" / "longmemeval_s_cleaned.json"))
+
     rng = Random(42)
     model = None
+    cache = None
+    config = None
 
-    if "dense" in strategies:
-        if not torch.cuda.is_available():
-            raise RuntimeError("CUDA is not available.")
+    dense_strategies = (
+        "dense",
+        "bm25_dense_rrf",
+        "bm25_dense_weighted",
+    )
 
+    if any(s in strategies for s in dense_strategies):
         model = SentenceTransformer(model_name, device="cuda")
 
-    scores = {strategy: {k: [] for k in K_VALUES} for strategy in strategies}
+        config = {
+            "model_name": model_name,
+            "max_seq_length": model.max_seq_length,
+            "normalize_embeddings": True,
+        }
 
-    for question in tqdm(dataset, desc="Benchmarking"):
+        cache = EmbeddingCache(str(BASE_DIR / "embeddings.db"))
 
-        relevant_ids = question["relevant_ids"]
+    try:
+        scores = {strategy: {k: [] for k in K_VALUES} for strategy in strategies}
 
-        if question["abstention_question"] or not relevant_ids:
-            continue
+        for question in tqdm(dataset, desc="Benchmarking"):
+            relevant_ids = question["relevant_ids"]
 
-        documents = sessions_to_documents(question["sessions"])
+            if question["abstention_question"] or not relevant_ids:
+                continue
 
-        for strategy in strategies:
+            documents = sessions_to_documents(question["sessions"])
 
-            ranking = retrieve(question["question"], documents, strategy, rng, model)
+            results = retrieve_many(
+                question["question"],
+                documents,
+                strategies,
+                rng,
+                model=model,
+                cache=cache,
+                config=config,
+            )
 
-            for k in K_VALUES:
+            for strategy, retrieval_result in results.items():
+                for k in K_VALUES:
+                    result = evaluate_retrieval(
+                        retrieval_result.ranking,
+                        relevant_ids,
+                        k,
+                    )
 
-                result = evaluate_retrieval(ranking, relevant_ids, k)
+                    scores[strategy][k].append(result)
 
-                scores[strategy][k].append(result)
+    finally:
+        if cache is not None:
+            cache.close()
 
-    # Aggregate and print results
+    # Print cache statistics
+    if cache is not None:
+        total = cache.hits + cache.misses
+        hit_rate = cache.hits / total if total else 0
+
+        print("\nEMBEDDING CACHE")
+        print(f"Total lookups: {total}")
+        print(f"Cache hits:    {cache.hits}")
+        print(f"Cache misses:  {cache.misses}")
+        print(f"Hit rate:      {hit_rate:.2%}")
+
+    # Print evaluation metrics
     for strategy, k_results in scores.items():
-
         print(f"\n{strategy.upper()}")
 
         for k, results in k_results.items():
-
             if not results:
                 print(f"K={k}: No evaluated questions")
                 continue
@@ -96,12 +203,23 @@ def run_benchmark(strategies: list[str], model_name: str = "all-MiniLM-L6-v2"):
 
 
 if __name__ == "__main__":
-    strategies = ["random", "bm25", "dense"]
+    strategies = [
+        "random",
+        "bm25",
+        "dense",
+        "bm25_dense_rrf",
+        "bm25_dense_weighted",
+    ]
 
     try:
-        run_benchmark(strategies, model_name="Alibaba-NLP/gte-modernbert-base")
+        run_benchmark(
+            strategies,
+            model_name="Alibaba-NLP/gte-modernbert-base",
+        )
+
     except Exception:
         playsound(str(BASE_DIR / "benchmark_failure.mp3"))
         raise
+
     else:
         playsound(str(BASE_DIR / "benchmark_success.mp3"))

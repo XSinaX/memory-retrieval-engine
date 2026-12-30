@@ -34,3 +34,4 @@ data/
 artifacts/
 cache/
 runs/
+embeddings.db

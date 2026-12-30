@@ -1,5 +1,7 @@
 import math
 from random import Random
+import numpy as np
+
 from indexing import InvertedIndex
 
 
@@ -34,4 +36,14 @@ def bm25_scores(query_tokens: list[str], index: InvertedIndex, k1: float = 1.5, 
 def bm25_retrieve(query_tokens: list[str], index: InvertedIndex, k1: float = 1.5, b: float = 0.75) -> list[str]:
     scores = bm25_scores(query_tokens, index, k1, b)
     ranked_ids = sorted(index.document_lengths, key=lambda doc_id: scores.get(doc_id, 0.0), reverse=True)
+    return ranked_ids
+
+
+def dense_retrieve(query_embedding: np.ndarray, document_embeddings: np.ndarray, document_ids: list[str]) -> list[str]:
+    scores = document_embeddings @ query_embedding
+    zipped_scores = zip(document_ids, scores, strict=True)
+    ranked_documents = sorted(zipped_scores, key=lambda pair: pair[1], reverse=True)
+    ranked_ids = []
+    for doc in ranked_documents:
+        ranked_ids.append(doc[0])
     return ranked_ids
